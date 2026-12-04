@@ -3,6 +3,7 @@ package profile
 import (
 	"fmt"
 	"regexp"
+	"runtime"
 	"strings"
 
 	"golang.org/x/exp/slices"
@@ -118,12 +119,32 @@ func KeyAndValueInTags(tags []Tag, key, value string) bool {
 	return false
 }
 
+// foldsPathCase reports whether the given fingerprint should be matched
+// case-insensitively.
+//
+// Windows file systems are case-insensitive: "C:\App\Tool.exe" and
+// "C:\App\tool.exe" are the same file. Processes report their path with the
+// spelling they were started with, so matching paths with strict equality
+// would create a second profile for the same executable as soon as the
+// spelling changes.
+func foldsPathCase(fp Fingerprint) bool {
+	return runtime.GOOS == "windows" && fp.Type == FingerprintTypePathID
+}
+
 type fingerprintEquals struct {
 	Fingerprint
+	fold bool
 }
 
 func (fp fingerprintEquals) Match(value string) (score int) {
-	if value == fp.Value {
+	matched := false
+	if fp.fold {
+		matched = strings.EqualFold(value, fp.Value)
+	} else {
+		matched = value == fp.Value
+	}
+
+	if matched {
 		return fingerprintEqualsBaseScore + checkMatchStrength(len(fp.Value))
 	}
 	return 0
@@ -131,13 +152,22 @@ func (fp fingerprintEquals) Match(value string) (score int) {
 
 type fingerprintPrefix struct {
 	Fingerprint
+	fold        bool
+	foldedValue string
 }
 
 func (fp fingerprintPrefix) Match(value string) (score int) {
-	if strings.HasPrefix(value, fp.Value) {
+	if fp.hasPrefix(value) {
 		return fingerprintPrefixBaseScore + checkMatchStrength(len(fp.Value))
 	}
 	return 0
+}
+
+func (fp fingerprintPrefix) hasPrefix(value string) bool {
+	if !fp.fold {
+		return strings.HasPrefix(value, fp.Value)
+	}
+	return strings.HasPrefix(strings.ToLower(value), fp.foldedValue)
 }
 
 type fingerprintRegex struct {
@@ -178,12 +208,14 @@ func ParseFingerprints(raw []Fingerprint, deprecatedLinkedPath string) (parsed *
 	// Add deprecated LinkedPath to fingerprints, if they are empty.
 	// TODO: Remove in v1.5
 	if len(raw) == 0 && deprecatedLinkedPath != "" {
+		fp := Fingerprint{
+			Type:      FingerprintTypePathID,
+			Operation: FingerprintOperationEqualsID,
+			Value:     deprecatedLinkedPath,
+		}
 		parsed.pathPrints = append(parsed.pathPrints, &fingerprintEquals{
-			Fingerprint: Fingerprint{
-				Type:      FingerprintTypePathID,
-				Operation: FingerprintOperationEqualsID,
-				Value:     deprecatedLinkedPath,
-			},
+			Fingerprint: fp,
+			fold:        foldsPathCase(fp),
 		})
 	}
 
@@ -212,10 +244,17 @@ func ParseFingerprints(raw []Fingerprint, deprecatedLinkedPath string) (parsed *
 		// Create and/or collect operation match functions.
 		switch entry.Operation {
 		case FingerprintOperationEqualsID:
-			parsed.addMatchingFingerprint(entry, fingerprintEquals{entry})
+			parsed.addMatchingFingerprint(entry, fingerprintEquals{
+				Fingerprint: entry,
+				fold:        foldsPathCase(entry),
+			})
 
 		case FingerprintOperationPrefixID:
-			parsed.addMatchingFingerprint(entry, fingerprintPrefix{entry})
+			parsed.addMatchingFingerprint(entry, fingerprintPrefix{
+				Fingerprint: entry,
+				fold:        foldsPathCase(entry),
+				foldedValue: strings.ToLower(entry.Value),
+			})
 
 		case FingerprintOperationRegexID:
 			regex, err := regexp.Compile(entry.Value)
