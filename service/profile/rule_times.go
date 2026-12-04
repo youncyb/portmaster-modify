@@ -85,6 +85,38 @@ func collectRuleTimeKeys(config map[string]interface{}) map[string]struct{} {
 	return keys
 }
 
+// freezeRuleEditTimes assigns the profile's current edit time to every rule
+// that has no stamp yet. This preserves the time the recent-rules UI displayed
+// before a profile merge rewrites the profile modified time.
+func freezeRuleEditTimes(profile *Profile) {
+	if profile == nil || profile.Config == nil {
+		return
+	}
+
+	previousTime := profileEditTime(profile)
+	if previousTime <= 0 {
+		return
+	}
+
+	times := readRuleEditTimes(profile.Config)
+	changed := false
+	for _, configKey := range []string{CfgOptionEndpointsKey, CfgOptionServiceEndpointsKey} {
+		for _, rule := range readRuleList(profile.Config, configKey) {
+			key, ok := ruleEditTimeKey(configKey, rule)
+			if !ok {
+				continue
+			}
+			if times[key] == 0 {
+				times[key] = previousTime
+				changed = true
+			}
+		}
+	}
+	if changed {
+		writeRuleEditTimes(profile, times)
+	}
+}
+
 // stampRuleEditTimes keeps the per-rule edit times independent from the profile
 // modified time. Rules that already carry a stamp keep it. Rules that existed
 // before but have no stamp are frozen at the previous profile time, so only

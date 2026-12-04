@@ -112,7 +112,7 @@ func start() error {
 	}
 
 	module.mgr.Go("clean active profiles", cleanActiveProfiles)
-	module.mgr.Go("merge case-only duplicate profiles", deduplicatePathProfiles)
+	module.mgr.Go("merge duplicate path profiles", deduplicatePathProfiles)
 
 	// Register config callback when starting, as it depends on the updates module,
 	// but the config system will already submit events earlier.

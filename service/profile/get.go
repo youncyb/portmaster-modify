@@ -113,13 +113,7 @@ func GetLocalProfile(id string, md MatchingData, createProfileCallback func() *P
 				Source:              SourceLocal,
 				PresentationPath:    md.Path(),
 				UsePresentationPath: true,
-				Fingerprints: []Fingerprint{
-					{
-						Type:      FingerprintTypePathID,
-						Operation: FingerprintOperationEqualsID,
-						Value:     fpPath,
-					},
-				},
+				Fingerprints:        newPathFingerprints(fpPath),
 			})
 		}
 	}

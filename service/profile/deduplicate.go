@@ -22,86 +22,109 @@ const (
 	cfgKeyDefaultAction    = "filter/defaultAction"
 )
 
-// deduplicatePathProfiles merges local profiles whose only fingerprint is a
-// path that differs merely in letter case.
+// deduplicatePathProfiles merges local profiles that describe the same
+// executable at the same path template. This covers both case-only path
+// duplicates and versioned directories such as
+// "...\EdgeWebView\Application\158.0.4370.61\msedgewebview2.exe".
 func deduplicatePathProfiles(w *mgr.WorkerCtx) error {
-	groups, err := collectCaseOnlyPathGroups()
+	if err := cleanupDuplicatePathRegexFingerprints(); err != nil {
+		log.Warningf("profile: failed to clean duplicate path regex fingerprints: %s", err)
+	}
+
+	groups, err := collectPathTemplateGroups()
 	if err != nil {
 		return err
 	}
 
 	merged := 0
 	for _, group := range groups {
-		if len(group) < 2 {
+		primary, secondaries := preparePathTemplateMerge(group)
+		if primary == nil || len(secondaries) == 0 {
 			continue
-		}
-
-		primary, secondaries := pickPrimaryProfile(group)
-		if primary == nil {
-			continue
-		}
-
-		for _, secondary := range secondaries {
-			mergeProfileConfig(primary, secondary)
 		}
 
 		_, err := MergeProfiles(primary.Name, primary, secondaries...)
 		if err != nil {
-			log.Warningf("profile: failed to merge case-only duplicate profiles of %q: %s", primary.Name, err)
+			log.Warningf("profile: failed to merge duplicate profiles of %q: %s", primary.Name, err)
 			continue
 		}
 
 		merged++
-		log.Infof("profile: merged %d case-only duplicate profile(s) of %q",
-			len(secondaries), primary.Name)
+		if group.versioned {
+			log.Infof("profile: merged %d versioned duplicate profile(s) of %q",
+				len(secondaries), primary.Name)
+		} else {
+			log.Infof("profile: merged %d case-only duplicate profile(s) of %q",
+				len(secondaries), primary.Name)
+		}
 	}
 
 	if merged > 0 {
-		log.Infof("profile: merged %d case-only duplicate profile group(s)", merged)
+		log.Infof("profile: merged %d duplicate profile group(s)", merged)
 	}
 
 	return nil
 }
 
-// collectCaseOnlyPathGroups returns profiles grouped by their lower-cased
-// path fingerprint. Only profiles with exactly one path fingerprint and no
-// other fingerprints are considered, so merging cannot change other matching
-// behavior.
-func collectCaseOnlyPathGroups() (map[string][]*Profile, error) {
+// cleanupDuplicatePathRegexFingerprints removes duplicate path regex
+// fingerprints that may have been produced by repeated merges.
+func cleanupDuplicatePathRegexFingerprints() error {
+	it, err := profileDB.Query(query.New(ProfilesDBPath + MakeScopedID(SourceLocal, "")))
+	if err != nil {
+		return fmt.Errorf("failed to query local profiles: %w", err)
+	}
+
+	var changedProfiles []*Profile
+	for r := range it.Next {
+		p, err := loadProfile(r)
+		if err != nil {
+			log.Debugf("profile: failed to load profile %s for regex cleanup: %s", r.Key(), err)
+			continue
+		}
+		if deduplicatePathRegexFingerprints(p) {
+			changedProfiles = append(changedProfiles, p)
+		}
+	}
+	if err := it.Err(); err != nil {
+		return fmt.Errorf("failed to iterate over local profiles: %w", err)
+	}
+
+	for _, p := range changedProfiles {
+		if err := p.Save(); err != nil {
+			log.Warningf("profile: failed to save profile %s after regex cleanup: %s", p.ScopedID(), err)
+		}
+	}
+	if len(changedProfiles) > 0 {
+		log.Infof("profile: removed duplicate path regex fingerprints from %d profile(s)",
+			len(changedProfiles))
+	}
+	return nil
+}
+
+// collectPathTemplateGroups returns local profiles grouped by their normalized
+// path template. Only profiles whose fingerprints are exclusively path equals
+// entries are considered, so merging cannot change other matching behavior.
+func collectPathTemplateGroups() ([]*pathTemplateGroup, error) {
 	it, err := profileDB.Query(query.New(ProfilesDBPath + MakeScopedID(SourceLocal, "")))
 	if err != nil {
 		return nil, fmt.Errorf("failed to query local profiles: %w", err)
 	}
 
-	groups := make(map[string][]*Profile)
+	var profiles []*Profile
 	for r := range it.Next {
 		p, err := loadProfile(r)
 		if err != nil {
 			log.Debugf("profile: failed to load profile %s for deduplication: %s", r.Key(), err)
 			continue
 		}
-
-		if p.Internal || len(p.Fingerprints) != 1 {
-			continue
-		}
-
-		fp := p.Fingerprints[0]
-		if fp.Type != FingerprintTypePathID || fp.Operation != FingerprintOperationEqualsID {
-			continue
-		}
-		if fp.Value == "" {
-			continue
-		}
-
-		key := strings.ToLower(fp.Value)
-		groups[key] = append(groups[key], p)
+		profiles = append(profiles, p)
 	}
 
 	if err := it.Err(); err != nil {
 		return nil, fmt.Errorf("failed to iterate over local profiles: %w", err)
 	}
 
-	return groups, nil
+	return groupProfilesByPathTemplate(profiles), nil
 }
 
 // pickPrimaryProfile chooses the profile that should survive the merge.
@@ -143,6 +166,9 @@ func countEndpointRules(p *Profile) int {
 // endpoint rules are appended, and the default action is inherited only when
 // the primary does not set one. Everything else keeps the primary's value.
 func mergeProfileConfig(primary, secondary *Profile) {
+	freezeRuleEditTimes(primary)
+	freezeRuleEditTimes(secondary)
+
 	for _, cfgKey := range []string{cfgKeyEndpoints, cfgKeyServiceEndpoints} {
 		extra := readRuleList(secondary.Config, cfgKey)
 		if len(extra) == 0 {
@@ -164,6 +190,20 @@ func mergeProfileConfig(primary, secondary *Profile) {
 		}
 
 		writeFilterValue(primary, cfgKey, existing)
+	}
+
+	// Keep per-rule edit timestamps from both profiles.
+	primaryTimes := readRuleEditTimes(primary.Config)
+	secondaryTimes := readRuleEditTimes(secondary.Config)
+	timesChanged := false
+	for key, value := range secondaryTimes {
+		if primaryTimes[key] == 0 {
+			primaryTimes[key] = value
+			timesChanged = true
+		}
+	}
+	if timesChanged {
+		writeRuleEditTimes(primary, primaryTimes)
 	}
 
 	if readFilterValue(primary.Config, cfgKeyDefaultAction) == nil {
