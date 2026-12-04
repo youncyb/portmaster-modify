@@ -95,90 +95,6 @@ function New-ZipFromDirectory {
     )
 }
 
-function Install-LocalPackageElevated {
-    param (
-        [Parameter(Mandatory = $true)][string]$CoreSrc,
-        [Parameter(Mandatory = $true)][string]$UiZipSrc,
-        [Parameter(Mandatory = $true)][string]$TargetDir,
-        [Parameter(Mandatory = $true)][string]$SvcName,
-        [switch]$SkipBackup
-    )
-
-    $backupFlag = if ($SkipBackup) { '$true' } else { '$false' }
-    $installScript = @"
-`$ErrorActionPreference = 'Stop'
-`$log = Join-Path `$env:TEMP 'pm-local-install.log'
-function Log(`$m) { `$m | Tee-Object -FilePath `$log -Append }
-try {
-  if (Test-Path `$log) { Remove-Item `$log -Force }
-  `$target = '$TargetDir'
-  `$coreSrc = '$CoreSrc'
-  `$uiSrc = '$UiZipSrc'
-  `$svc = '$SvcName'
-  `$noBackup = $backupFlag
-
-  if (-not (Test-Path -LiteralPath `$target)) {
-    throw "Install directory not found: `$target"
-  }
-
-  Log "=== Backup ==="
-  if (-not `$noBackup) {
-    `$backup = Join-Path `$env:TEMP ("pm-backup_" + (Get-Date -Format 'yyyyMMdd_HHmmss'))
-    New-Item -ItemType Directory -Path `$backup -Force | Out-Null
-    if (Test-Path (Join-Path `$target 'portmaster-core.exe')) {
-      Copy-Item (Join-Path `$target 'portmaster-core.exe') `$backup -Force
-    }
-    if (Test-Path (Join-Path `$target 'portmaster.zip')) {
-      Copy-Item (Join-Path `$target 'portmaster.zip') `$backup -Force
-    }
-    Log "Backup: `$backup"
-  } else {
-    Log "Backup skipped"
-  }
-
-  Log "=== Stop service ==="
-  Stop-Service -Name `$svc -Force -ErrorAction SilentlyContinue
-  Start-Sleep -Seconds 2
-  Get-Process -Name 'portmaster-core','portmaster' -ErrorAction SilentlyContinue |
-    Stop-Process -Force -ErrorAction SilentlyContinue
-  Start-Sleep -Seconds 2
-  Log "Service: `$((Get-Service -Name `$svc).Status)"
-
-  Log "=== Replace files ==="
-  Copy-Item -LiteralPath `$coreSrc -Destination (Join-Path `$target 'portmaster-core.exe') -Force
-  Copy-Item -LiteralPath `$uiSrc -Destination (Join-Path `$target 'portmaster.zip') -Force
-  Log "Core=`$((Get-Item (Join-Path `$target 'portmaster-core.exe')).Length)"
-  Log "UI=`$((Get-Item (Join-Path `$target 'portmaster.zip')).Length)"
-
-  Log "=== Start service ==="
-  Start-Service -Name `$svc
-  Start-Sleep -Seconds 3
-  Log "Service: `$((Get-Service -Name `$svc).Status)"
-  Log "DONE"
-} catch {
-  Log "ERROR: `$(`$_.Exception.Message)"
-  try { Start-Service -Name '$SvcName' -ErrorAction SilentlyContinue } catch {}
-  exit 1
-}
-"@
-
-    $scriptPath = Join-Path $env:TEMP "pm-local-install.ps1"
-    Set-Content -LiteralPath $scriptPath -Value $installScript -Encoding UTF8
-
-    $proc = Start-Process -FilePath "powershell.exe" `
-        -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $scriptPath) `
-        -Verb RunAs -PassThru -Wait
-
-    $logPath = Join-Path $env:TEMP "pm-local-install.log"
-    if (Test-Path -LiteralPath $logPath) {
-        Get-Content -LiteralPath $logPath | ForEach-Object { Write-Host "    $_" }
-    }
-
-    if ($proc.ExitCode -ne 0) {
-        throw "Install failed (exit code: $($proc.ExitCode)). See $logPath"
-    }
-}
-
 # ---- main ----
 
 $originalDir = Get-Location
@@ -330,16 +246,34 @@ Or re-run:
 
     # -------- optional install --------
     if ($Install) {
-        Write-Step "Install to $InstallDir (elevated)"
+        Write-Step "Install to $InstallDir via install_portmaster.ps1"
         if (-not (Test-Path -LiteralPath $InstallDir)) {
             throw "InstallDir not found: $InstallDir"
         }
-        Install-LocalPackageElevated `
-            -CoreSrc $coreOut `
-            -UiZipSrc $uiZipOut `
-            -TargetDir $InstallDir `
-            -SvcName $ServiceName `
-            -SkipBackup:$NoBackup
+
+        $installer = Join-Path $scriptDir "install_portmaster.ps1"
+        if (-not (Test-Path -LiteralPath $installer)) {
+            throw "Missing installer script: $installer"
+        }
+
+        # Keeps service registration, driver load and autostart in one place.
+        # SkipDownload: core and UI are the freshly built artifacts below.
+        # The installer elevates itself when needed.
+        $installArgs = @{
+            InstallDir = $InstallDir
+            SkipDownload = $true
+            CorePath = $coreOut
+            UiZipPath = $uiZipOut
+        }
+        if ($ServiceName -ne 'PortmasterCore') {
+            $installArgs['ServiceName'] = $ServiceName
+        }
+
+        & $installer @installArgs
+        if (-not $?) {
+            throw "install_portmaster.ps1 failed"
+        }
+
         Write-Ok "Install finished. Please fully restart the Portmaster desktop UI."
     } else {
         Write-Warn "Not installed. Use -Install to replace the running instance."

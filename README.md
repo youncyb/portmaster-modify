@@ -99,63 +99,111 @@ git checkout modify && git merge development
 git checkout main && git merge modify
 ```
 
-### 7. Windows 本机精简打包与安装
+### 7. Windows 安装与更新
 
-官方完整发布依赖 Earthly/Docker 多平台构建与安装器流水线。本修改版日常迭代更适合 **精简打包**：只重编 **Core + UI**，覆盖已安装目录中的两个文件即可验证功能（与本仓库开发时的替换方式一致）。
+不再需要「先装官方版，再手工替换」。本仓库提供独立安装脚本，自己完成组件下载、服务注册、驱动加载和启动项。
 
-#### 背景说明
-
-| 组件 | 文件 | 是否需要自编 |
-|------|------|----------------|
-| 核心服务 | `portmaster-core.exe` | **是**（Go） |
-| Web UI | `portmaster.zip` | **是**（Angular） |
-| 桌面壳 | `portmaster.exe` | 否（可用现有安装） |
-| 驱动 / DLL | `portmaster-kext.sys`、`portmaster-core.dll` 等 | 否（沿用官方二进制） |
-
-- UI 由 Core 从同目录的 `portmaster.zip` 加载。  
-- 日/周/月流量等数据写在本机数据目录（如 `C:\ProgramData\Portmaster\databases\history.db`），与打包方式无关。  
-- 精简包 **不是** 官方 NSIS/MSI 安装器；分发时请标明非官方修改版。
-
-#### 一键脚本
+#### 7.1 一次性安装（推荐）
 
 脚本路径：
 
 ```text
-packaging/windows/dev_helpers/build_local_package.ps1
+packaging/windows/dev_helpers/install_portmaster.ps1
 ```
 
-依赖：已安装 **Go**、**Node.js/npm**；使用 `-Install` 时需管理员权限（UAC）。
+**请用普通用户运行**（不要以管理员启动 PowerShell）。脚本会自动：
+
+1. 下载官方组件（`portmaster-core.exe`、`portmaster.zip`、`portmaster.exe`、`WebView2Loader.dll`、`portmaster-core.dll`、`assets.zip`、`portmaster-kext.sys`）
+2. 弹出 UAC，提权完成服务注册与启动
 
 ```powershell
 cd packaging\windows\dev_helpers
 
-# 仅编译打包（production UI）
-.\build_local_package.ps1
+# 全新安装（默认 D:\app\Portmaster）
+.\install_portmaster.ps1
 
-# 开发配置 UI + npm 代理
-.\build_local_package.ps1 -Development -Proxy http://127.0.0.1:1086
+# 指定目录与版本
+.\install_portmaster.ps1 -InstallDir "C:\apps\Portmaster" -Version 2.2.9
 
-# 编译并安装到本机（默认 D:\app\Portmaster，会弹 UAC）
-.\build_local_package.ps1 -Install -InstallDir "D:\app\Portmaster"
+# 覆盖代理（默认自动探测）
+.\install_portmaster.ps1 -Proxy http://127.0.0.1:1086
 
-# 已有产物，只重新安装
-.\build_local_package.ps1 -SkipCore -SkipUI -Install
+# 只下载，不注册服务
+.\install_portmaster.ps1 -InstallDir "D:\app\Portmaster" -SkipService
 ```
+
+**为什么分两阶段**：本机 HTTP 代理通常只对普通用户令牌可用。UAC 提权后的进程连接 `127.0.0.1:<代理端口>` 可能被系统拒绝（`socket access permissions`）。因此下载在提权前完成，提权阶段只部署文件和注册服务。
+
+**下载路由**：先实际请求一次探针 URL（`updates.safing.io` 上的小文件），根据结果选择路由，而不是只看端口是否监听。
+
+1. 显式 `-Proxy`：先测该代理
+2. 直连：探针成功则直连
+3. 自动候选：`HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` 环境变量，以及 `127.0.0.1:1086`、`7890`、`10809`、`8080`、`1080`
+4. 全部失败：在控制台提示手动输入代理 URL（最多 3 次）
+
+`-NoProxy` 强制直连；`-NonInteractive` 关闭手动输入提示。单个文件下载失败时仍会回退直连重试。
 
 常用参数：
 
 | 参数 | 说明 |
 |------|------|
-| `-Development` / `-d` | UI 使用 development 配置 |
-| `-Proxy <url>` | npm 使用 HTTP 代理 |
-| `-GoProxy <url>` | 默认 `https://goproxy.cn,direct` |
-| `-SkipNpmInstall` | 跳过 `npm install` |
-| `-SkipCore` / `-SkipUI` | 跳过对应编译 |
-| `-Install` | 停止服务、备份、替换、重启 `PortmasterCore` |
 | `-InstallDir` | 安装目录，默认 `D:\app\Portmaster` |
-| `-NoBackup` | 安装时不备份旧文件 |
+| `-Version` | core / UI / kext 版本，默认 `2.2.9` |
+| `-AppVersion` | 桌面壳版本，默认 `2.2.8`（通常比 core 慢一版） |
+| `-Proxy <url>` | 显式 HTTP 代理 |
+| `-NoProxy` | 强制直连，跳过代理探测 |
+| `-CorePath` / `-UiZipPath` / `-KextPath` | 用本地编译产物覆盖下载结果 |
+| `-SkipDownload` | 不下载，使用目录已有文件 |
+| `-SkipService` | 只准备文件，不注册/启动服务 |
+| `-Force` | 重新下载已有文件 |
 
-#### 产物
+脚本会写入：
+
+- 服务 `PortmasterCore`（`LocalSystem`，自动启动）
+- 开机启动项 `HKLM\...\Run\Portmaster`
+- 卸载项 `HKLM\...\Uninstall\Portmaster`，卸载脚本为安装目录下 `Uninstall-Portmaster.ps1`
+
+驱动服务 `PortmasterKext` 由 core 启动时自动创建，无需单独注册。
+
+#### 7.2 更新已安装实例
+
+**方式 A：官方新版本**
+
+```powershell
+.\install_portmaster.ps1 -InstallDir "D:\app\Portmaster" -Version 2.2.9 -Force
+```
+
+**方式 B：本仓库编译产物**（先跑 `build_local_package.ps1`）
+
+```powershell
+.\install_portmaster.ps1 -InstallDir "D:\app\Portmaster" -SkipDownload `
+  -CorePath ..\..\..\.tmp-build\portmaster-core.exe `
+  -UiZipPath ..\..\..\.tmp-build\portmaster-ui.zip `
+  -KextPath  ..\..\..\.tmp-build\portmaster-kext_v2-1-2.sys
+```
+
+安装完成后 **完全退出并重新打开** 桌面端；只刷新页面可能仍是旧 UI。
+
+#### 7.3 编译打包（可选）
+
+脚本：`packaging/windows/dev_helpers/build_local_package.ps1`
+
+依赖 Go、Node.js/npm。
+
+```powershell
+cd packaging\windows\dev_helpers
+
+# production UI
+.\build_local_package.ps1
+
+# 开发配置 UI + npm 代理
+.\build_local_package.ps1 -Development -Proxy http://127.0.0.1:1086
+
+# 编译后直接调用独立安装脚本
+.\build_local_package.ps1 -Install -InstallDir "D:\app\Portmaster"
+```
+
+产物：
 
 ```text
 packaging/windows/dev_helpers/dist/local-package/
@@ -164,17 +212,32 @@ packaging/windows/dev_helpers/dist/local-package/
   REPLACE.txt
 ```
 
-#### 手动替换步骤（不用 `-Install` 时）
+#### 7.4 组件与数据
 
-1. 停止服务 `PortmasterCore`，并退出桌面端 `portmaster.exe`  
-2. 备份安装目录中的 `portmaster-core.exe`、`portmaster.zip`  
-3. 将产物复制到安装目录（示例：`D:\app\Portmaster\`）  
-4. 启动服务 `PortmasterCore`  
-5. **完全退出后重新打开** 桌面端（仅刷新页面可能仍是旧 UI）
+| 组件 | 文件 | 来源 |
+|------|------|------|
+| 核心服务 | `portmaster-core.exe` | 本仓库编译或官方下载 |
+| Web UI | `portmaster.zip` | 本仓库编译或官方下载 |
+| 桌面壳 | `portmaster.exe` | 官方下载（无需自编） |
+| 驱动 | `portmaster-kext.sys` | 官方签名版本（v2.2.9 对应 2.1.2） |
+| 资源 / DLL | `assets.zip`、`portmaster-core.dll`、`WebView2Loader.dll` | 官方下载 |
 
-#### 与官方完整打包的关系
+- UI 由 core 从同目录 `portmaster.zip` 加载。
+- 数据目录 `C:\ProgramData\Portmaster`，包含 `config.json`、`logs`、`databases`（含 `history.db`）、`intel`。
+- 卸载时服务与启动项会移除，程序目录与数据目录保留。
 
-若需要 `.exe`/`.msi` 安装包，请参考仓库 `packaging/README.md` 与 `earthly +release-prep` 流程（通常需 Linux + Docker/Earthly，再在 Windows 上生成安装器）。精简脚本 **不替代** 该流程。
+#### 7.5 与官方安装器的区别
+
+| 项目 | 官方安装器 | 本脚本 |
+|------|------------|--------|
+| 服务注册 | 是 | 是 |
+| 驱动加载 | 是 | 是（core 自动创建） |
+| 开机启动项 | 是 | 是 |
+| 卸载项 | 是（`uninstall.exe`） | 是（`Uninstall-Portmaster.ps1`） |
+| 需要先装官方版 | — | **否** |
+| 安装包签名 | 有 | 无（脚本） |
+
+若需要正式的 `.exe`/`.msi` 安装包，仍请参考 `packaging/README.md` 与 `earthly +release-prep` 流程。
 
 ---
 
