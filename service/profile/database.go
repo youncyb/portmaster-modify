@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/safing/portmaster/base/config"
 	"github.com/safing/portmaster/base/database"
@@ -159,6 +160,13 @@ func (h *databaseHook) PrePut(r record.Record) (record.Record, error) {
 		return nil, fmt.Errorf("invalid fingerprint: %w", fpErr)
 	}
 
+	// Keep per-rule edit times stable across saves that do not go through the
+	// recent-rules editor, such as prompt decisions.
+	if r.Meta() == nil || !r.Meta().IsDeleted() {
+		previous := loadProfileForRuleTimes(r.Key())
+		stampRuleEditTimes(profile, previous, profileEditTime(previous), time.Now().Unix())
+	}
+
 	// parse config
 	err = profile.parseConfig()
 	if err != nil {
@@ -167,4 +175,28 @@ func (h *databaseHook) PrePut(r record.Record) (record.Record, error) {
 	}
 
 	return profile, nil
+}
+
+// loadProfileForRuleTimes returns the stored state of a profile before the
+// current save. New profiles yield nil.
+func loadProfileForRuleTimes(key string) *Profile {
+	if key == "" {
+		return nil
+	}
+
+	stored, err := profileDB.Get(key)
+	if err != nil {
+		if !errors.Is(err, database.ErrNotFound) {
+			log.Warningf("profile: failed to load previous state of %s for rule timestamps: %s", key, err)
+		}
+		return nil
+	}
+
+	previous, err := EnsureProfile(stored)
+	if err != nil {
+		log.Warningf("profile: failed to parse previous state of %s for rule timestamps: %s", key, err)
+		return nil
+	}
+
+	return previous
 }
